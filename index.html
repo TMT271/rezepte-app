@@ -361,14 +361,14 @@ function settingsView(){
  <div class="imp" style="padding:8px 0 0">
  <div class="two"><label style="font-weight:600">GitHub-Name<input type="text" id="ghUser" value="${esc(cfg.get('ghUser'))}" placeholder="z. B. TMT271" autocapitalize="off" style="margin-top:6px;width:100%;border:1px solid var(--line);background:var(--card);border-radius:12px;padding:12px;font-size:16px"></label>
  <label style="font-weight:600">Projekt<input type="text" id="ghRepo" value="${esc(cfg.get('ghRepo','rezepte-daten'))}" autocapitalize="off" style="margin-top:6px;width:100%;border:1px solid var(--line);background:var(--card);border-radius:12px;padding:12px;font-size:16px"></label></div>
- <input type="password" id="ghToken" placeholder="Zugangsschlüssel (github_pat_…)" autocomplete="off" value="${esc(cfg.get('ghToken'))}">
+ <input type="password" id="ghToken" name="gh-token-rezepte" placeholder="Zugangsschlüssel (github_pat_…)" autocomplete="new-password" spellcheck="false" autocapitalize="off" value="${esc(cfg.get('ghToken'))}">
  <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn pri" id="ghSave">Verbinden und synchronisieren</button>${cfg.get('ghToken')?'<button class="btn" id="ghOff">Trennen</button>':''}</div>
  <p id="syncStatus" class="meta" style="margin:0">${esc(Sync.statusText())}</p></div></div>
  <div class="panel"><h3>Sicherung</h3><p>Deine Rezepte liegen nur auf diesem Gerät. Speichere ab und zu eine Sicherung, z. B. in iCloud Drive.</p>
  <div class="dfoot" style="margin:10px 0 0"><button class="btn pri" id="exp">Sicherung speichern</button><button class="btn" id="copyExp">Als Text kopieren</button><label class="btn" style="font-weight:600">Sicherung laden<input type="file" id="imp" accept=".json,application/json" hidden></label></div>
  <details style="margin-top:12px"><summary style="min-height:44px;display:flex;align-items:center">Sicherung als Text einfügen</summary><textarea id="impText" placeholder="Hier den kopierten Sicherungstext einfügen"></textarea><button class="btn" id="impGo" style="margin-top:8px">Einlesen</button></details></div>
  <div class="panel"><h3>KI-Import</h3><p>Dein Anthropic-API-Schlüssel. Er wird nur auf diesem Gerät gespeichert und nur an Anthropic geschickt.</p>
- <div class="imp" style="padding:8px 0 0"><input type="password" id="apiKey" placeholder="sk-ant-…" autocomplete="off" value="${esc(cfg.get('key'))}">
+ <div class="imp" style="padding:8px 0 0"><input type="password" id="apiKey" name="anthropic-key-rezepte" placeholder="sk-ant-…" autocomplete="new-password" spellcheck="false" autocapitalize="off" value="${esc(cfg.get('key'))}">
  <label style="font-weight:600">Modell<select id="model" style="margin-top:6px">${MODELS.map(([v,t])=>`<option value="${v}"${cfg.get('model','claude-opus-5-5')===v?' selected':''}>${t}</option>`).join('')}</select></label>
  <button class="btn pri" id="saveKey" style="justify-self:start">Speichern</button></div></div>
  ${R.some(r=>r.sample)?'<div class="panel"><h3>Beispielrezepte</h3><p>Die drei mitgelieferten Beispiele entfernen.</p><button class="btn warn" id="delSamples">Beispiele löschen</button></div>':''}
@@ -589,7 +589,10 @@ function bindSettings(){
  $('#imp').addEventListener('change',async e=>{const f=e.target.files[0];if(f)importJson(await f.text())});
  $('#impGo').addEventListener('click',()=>importJson($('#impText').value));
  $('#ghSave').addEventListener('click',async()=>{
-  cfg.set('ghUser',$('#ghUser').value.trim());cfg.set('ghRepo',$('#ghRepo').value.trim()||'rezepte-daten');cfg.set('ghToken',$('#ghToken').value.trim());
+  const tok=$('#ghToken').value.replace(/\s+/g,'');
+  if(!/^(github_pat_|ghp_)/.test(tok)){toast('Das sieht nicht wie ein GitHub-Schlüssel aus. Er beginnt mit „github_pat_“.');return}
+  $('#ghToken').value=tok;
+  cfg.set('ghUser',$('#ghUser').value.trim());cfg.set('ghRepo',$('#ghRepo').value.trim()||'rezepte-daten');cfg.set('ghToken',tok);
   const ok=await Sync.run(true);if(ok){toast('Verbunden');route()}});
  $('#ghOff')?.addEventListener('click',async()=>{if(!await ask('Synchronisierung auf diesem Gerät trennen? Deine Rezepte bleiben hier und auf GitHub erhalten.','Trennen'))return;
   cfg.set('ghToken','');cfg.set('lastSync','');route()});
