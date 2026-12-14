@@ -357,6 +357,13 @@ function settingsView(){
  return `<header class="subhead"><div class="wrap"><div class="row"><a class="ibtn" href="#" aria-label="Zurück">${I.back}</a><h2>Einstellungen</h2></div></div></header>
  <div class="wrap">
  <div class="panel"><h3>Deine Sammlung</h3><p>${R.length} Rezepte, insgesamt ${cooked}× gekocht.</p></div>
+ <div class="panel"><h3>Auf allen Geräten</h3><p>Synchronisiert deine Rezepte über dein privates GitHub-Projekt. Trag auf jedem Gerät dieselben Daten ein.</p>
+ <div class="imp" style="padding:8px 0 0">
+ <div class="two"><label style="font-weight:600">GitHub-Name<input type="text" id="ghUser" value="${esc(cfg.get('ghUser'))}" placeholder="z. B. TMT271" autocapitalize="off" style="margin-top:6px;width:100%;border:1px solid var(--line);background:var(--card);border-radius:12px;padding:12px;font-size:16px"></label>
+ <label style="font-weight:600">Projekt<input type="text" id="ghRepo" value="${esc(cfg.get('ghRepo','rezepte-daten'))}" autocapitalize="off" style="margin-top:6px;width:100%;border:1px solid var(--line);background:var(--card);border-radius:12px;padding:12px;font-size:16px"></label></div>
+ <input type="password" id="ghToken" placeholder="Zugangsschlüssel (github_pat_…)" autocomplete="off" value="${esc(cfg.get('ghToken'))}">
+ <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn pri" id="ghSave">Verbinden und synchronisieren</button>${cfg.get('ghToken')?'<button class="btn" id="ghOff">Trennen</button>':''}</div>
+ <p id="syncStatus" class="meta" style="margin:0">${esc(Sync.statusText())}</p></div></div>
  <div class="panel"><h3>Sicherung</h3><p>Deine Rezepte liegen nur auf diesem Gerät. Speichere ab und zu eine Sicherung, z. B. in iCloud Drive.</p>
  <div class="dfoot" style="margin:10px 0 0"><button class="btn pri" id="exp">Sicherung speichern</button><button class="btn" id="copyExp">Als Text kopieren</button><label class="btn" style="font-weight:600">Sicherung laden<input type="file" id="imp" accept=".json,application/json" hidden></label></div>
  <details style="margin-top:12px"><summary style="min-height:44px;display:flex;align-items:center">Sicherung als Text einfügen</summary><textarea id="impText" placeholder="Hier den kopierten Sicherungstext einfügen"></textarea><button class="btn" id="impGo" style="margin-top:8px">Einlesen</button></details></div>
@@ -367,6 +374,85 @@ function settingsView(){
  ${R.some(r=>r.sample)?'<div class="panel"><h3>Beispielrezepte</h3><p>Die drei mitgelieferten Beispiele entfernen.</p><button class="btn warn" id="delSamples">Beispiele löschen</button></div>':''}
  </div>`;
 }
+
+/* ---------- Löschen ---------- */
+async function removeRecipe(r){
+ R=R.filter(x=>x!==r);
+ if(r.sample||!r._sha){await DB.del(r.id);return}       // nie synchronisiert: einfach weg
+ await DB.put({id:r.id,deleted:true,updated:Date.now(),_sha:r._sha,_imgSha:r._imgSha,_dirty:true});Sync.soon();
+}
+
+/* ---------- Synchronisierung über ein privates GitHub-Projekt ---------- */
+const b64enc=str=>{const b=new TextEncoder().encode(str);let s='';for(let i=0;i<b.length;i+=0x8000)s+=String.fromCharCode(...b.subarray(i,i+0x8000));return btoa(s)};
+const b64dec=b64=>{const bin=atob(b64.replace(/\s/g,''));const b=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)b[i]=bin.charCodeAt(i);return new TextDecoder().decode(b)};
+const Sync={busy:false,again:false,t:null,err:'',
+ on(){return !!(cfg.get('ghToken')&&cfg.get('ghUser')&&cfg.get('ghRepo'))},
+ statusText(){if(!this.on())return 'Nicht verbunden.';if(this.err)return 'Fehler: '+this.err;
+  const l=+cfg.get('lastSync');return l?'Zuletzt synchronisiert: '+new Date(l).toLocaleString('de-DE',{dateStyle:'short',timeStyle:'short'}):'Noch nicht synchronisiert.'},
+ show(){const e=document.getElementById('syncStatus');if(e)e.textContent=this.statusText()},
+ soon(){if(!this.on())return;clearTimeout(this.t);this.t=setTimeout(()=>this.run(),1500)},
+ async api(path,opt={}){
+  const res=await fetch(`https://api.github.com/repos/${encodeURIComponent(cfg.get('ghUser'))}/${encodeURIComponent(cfg.get('ghRepo'))}${path}`,
+   {...opt,cache:'no-store',headers:{Authorization:'Bearer '+cfg.get('ghToken'),Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(opt.body?{'Content-Type':'application/json'}:{})}});
+  if(res.status===401)throw new Error('Zugangsschlüssel ungültig oder abgelaufen');
+  if(res.status===403)throw new Error('Kein Schreibrecht. Beim Zugangsschlüssel „Contents: Read and write“ wählen');
+  if(res.status===404)throw new Error('Projekt nicht gefunden. GitHub-Name und Projektname prüfen');
+  if(!res.ok){const e=new Error('GitHub antwortet mit Fehler '+res.status);e.status=res.status;throw e}
+  return res.status===204?null:res.json()},
+ async put(path,b64,sha,msg){return this.api('/contents/'+path,{method:'PUT',body:JSON.stringify({message:msg,content:b64,...(sha?{sha}:{})})})},
+ async run(manual=false){
+  if(!this.on())return false;
+  if(this.busy){this.again=true;return false}
+  if(!navigator.onLine){this.err='offline';this.show();return false}
+  this.busy=true;this.err='';let changed=false;
+  try{
+   const tree=await this.api('/git/trees/HEAD?recursive=1');
+   const remote=new Map(),imgs=new Map();
+   for(const f of tree.tree||[]){let m;
+    if(m=f.path.match(/^recipes\/(.+)\.json$/))remote.set(m[1],f.sha);
+    else if(m=f.path.match(/^images\/(.+)\.jpg$/))imgs.set(m[1],f.sha)}
+   const local=new Map((await DB.all()).filter(r=>!r.sample).map(r=>[r.id,r]));
+   // 1. Herunterladen, was sich auf GitHub geändert hat
+   for(const [id,sha] of remote){
+    const l=local.get(id);if(l&&l._sha===sha)continue;
+    const blob=await this.api('/git/blobs/'+sha);const rem=JSON.parse(b64dec(blob.content));
+    if(rem.deleted){if(l){await DB.del(id);local.delete(id);changed=true}continue}
+    if(rem.imageFile){const isha=imgs.get(id);
+     if(isha&&(!l||l._imgSha!==isha)){const ib=await this.api('/git/blobs/'+isha);rem.image='data:image/jpeg;base64,'+ib.content.replace(/\s/g,'');rem._imgSha=isha;rem._imgUp=rem.image.length}
+     else if(l){rem.image=l.image;rem._imgSha=l._imgSha;rem._imgUp=l._imgUp}
+     delete rem.imageFile}
+    let merged=rem;
+    if(l&&l._dirty&&!l.deleted){ // auf beiden Seiten geändert: neuere Version gewinnt, Kochtermine werden zusammengeführt
+     merged=(l.updated||0)>(rem.updated||0)?{...l}:{...rem,_dirty:true};
+     merged.cooked=[...new Set([...(l.cooked||[]),...(rem.cooked||[])])].sort();merged._dirty=true}
+    else if(l&&l.deleted&&l._dirty){merged={...l}}            // lokal gelöscht: Löschung gewinnt
+    merged._sha=sha;await DB.put(merged);local.set(id,merged);changed=true;
+   }
+   // auf GitHub entfernt, hier schon einmal synchronisiert -> auch hier entfernen
+   for(const [id,l] of local)if(l._sha&&!remote.has(id)&&!l._dirty){await DB.del(id);local.delete(id);changed=true}
+   // 2. Hochladen, was hier neu oder geändert ist
+   for(const [id,l] of local){
+    if(!(l._dirty||!l._sha))continue;
+    const out=clean(l);
+    if(!l.deleted&&typeof l.image==='string'&&l.image.startsWith('data:image/jpeg')){
+     if(!l._imgSha||l._imgUp!==l.image.length){
+      const r=await this.put(`images/${id}.jpg`,l.image.split(',')[1],imgs.get(id)||l._imgSha,'Bild: '+l.title);
+      l._imgSha=r.content.sha;l._imgUp=l.image.length}
+     out.image='';out.imageFile=true}
+    const r=await this.put(`recipes/${id}.json`,b64enc(JSON.stringify(out,null,1)),remote.get(id)||l._sha,(l.deleted?'Gelöscht: ':'')+(l.title||id));
+    l._sha=r.content.sha;l._dirty=false;
+    if(l.deleted)await DB.del(id);else await DB.put(l);
+   }
+   cfg.set('lastSync',String(Date.now()));
+   if(changed){R=(await DB.all()).filter(r=>!r.deleted);const h=location.hash.slice(1);if(!h||h.startsWith('r-'))route()}
+   return true;
+  }catch(e){this.err=e.message||'unbekannt';if(manual)toast(this.err);return false}
+  finally{this.busy=false;this.show();if(this.again){this.again=false;this.soon()}}
+ }
+};
+addEventListener('online',()=>Sync.soon());
+window.__rz={get R(){return R},Sync};  // für Tests
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')Sync.run()});
 
 /* ---------- Router ---------- */
 const app=$('#app');
@@ -395,7 +481,7 @@ function bindList(){
  $('#fab').addEventListener('click',()=>go('import'));
 }
 
-async function save(r){r.updated=Date.now();try{await DB.put(r)}catch(e){toast('Speichern fehlgeschlagen: Speicher voll?');throw e}}
+async function save(r){r.updated=Date.now();r._dirty=true;try{await DB.put(r)}catch(e){toast('Speichern fehlgeschlagen: Speicher voll?');throw e}Sync.soon()}
 
 function bindDetail(r){
  const key='done-'+r.id;
@@ -420,7 +506,7 @@ function bindDetail(r){
   r.cooked=r.cooked.filter(x=>x!==b.dataset.del);await save(r);route()}));
  $('#delR').addEventListener('click',async()=>{
   if(!await ask(`„${r.title}“ wirklich löschen? Das lässt sich nicht rückgängig machen.`,'Löschen'))return;
-  await DB.del(r.id);R=R.filter(x=>x!==r);go('');toast('Rezept gelöscht')});
+  await removeRecipe(r);go('');toast('Rezept gelöscht')});
 }
 
 let impFiles=[];
@@ -478,7 +564,8 @@ function bindForm(r){
   if(!r){R.push(o);setDraft(null)}go('r-'+o.id);toast('Gespeichert')});
 }
 
-const exportJson=()=>JSON.stringify({app:'meine-rezepte',version:1,exported:new Date().toISOString(),recipes:R},null,0);
+const clean=r=>{const o={};for(const k in r)if(!k.startsWith('_'))o[k]=r[k];return o};
+const exportJson=()=>JSON.stringify({app:'meine-rezepte',version:1,exported:new Date().toISOString(),recipes:R.map(clean)},null,0);
 async function importJson(text){
  let d;try{d=JSON.parse(text)}catch(e){toast('Das ist keine gültige Sicherung');return}
  const list=Array.isArray(d)?d:d.recipes;if(!Array.isArray(list)){toast('Keine Rezepte gefunden');return}
@@ -488,8 +575,9 @@ async function importJson(text){
    ingredients:Array.isArray(x.ingredients)?x.ingredients.map(String):[],steps:Array.isArray(x.steps)?x.steps.map(String):[],tags:Array.isArray(x.tags)?x.tags.map(String):[],
    notes:x.notes||'',cooked:Array.isArray(x.cooked)?[...new Set(x.cooked)].sort():[],created:x.created||Date.now(),updated:x.updated||Date.now()};
   const ex=R.find(y=>y.id===r.id);
+  r._dirty=true;
   if(ex){r.cooked=[...new Set([...ex.cooked,...r.cooked])].sort();Object.assign(ex,r);await DB.put(ex);u++}else{R.push(r);await DB.put(r);n++}}
- toast(`${n} neu, ${u} aktualisiert`);route();
+ toast(`${n} neu, ${u} aktualisiert`);route();Sync.soon();
 }
 function bindSettings(){
  $('#exp').addEventListener('click',()=>{
@@ -500,17 +588,22 @@ function bindSettings(){
  $('#copyExp').addEventListener('click',async()=>{try{await navigator.clipboard.writeText(exportJson());toast('Sicherung kopiert')}catch(e){toast('Kopieren nicht erlaubt')}});
  $('#imp').addEventListener('change',async e=>{const f=e.target.files[0];if(f)importJson(await f.text())});
  $('#impGo').addEventListener('click',()=>importJson($('#impText').value));
+ $('#ghSave').addEventListener('click',async()=>{
+  cfg.set('ghUser',$('#ghUser').value.trim());cfg.set('ghRepo',$('#ghRepo').value.trim()||'rezepte-daten');cfg.set('ghToken',$('#ghToken').value.trim());
+  const ok=await Sync.run(true);if(ok){toast('Verbunden');route()}});
+ $('#ghOff')?.addEventListener('click',async()=>{if(!await ask('Synchronisierung auf diesem Gerät trennen? Deine Rezepte bleiben hier und auf GitHub erhalten.','Trennen'))return;
+  cfg.set('ghToken','');cfg.set('lastSync','');route()});
  $('#saveKey').addEventListener('click',()=>{cfg.set('key',$('#apiKey').value.trim());cfg.set('model',$('#model').value);toast('Gespeichert')});
- $('#delSamples')?.addEventListener('click',async()=>{for(const r of R.filter(x=>x.sample))await DB.del(r.id);R=R.filter(x=>!x.sample);route();toast('Beispiele gelöscht')});
+ $('#delSamples')?.addEventListener('click',async()=>{for(const r of R.filter(x=>x.sample))await removeRecipe(r);route();toast('Beispiele gelöscht')});
 }
 
 /* ---------- Start ---------- */
 (async()=>{
  await DB.open();
- R=await DB.all();
+ R=(await DB.all()).filter(r=>!r.deleted);
  let seeded=false;try{seeded=localStorage.getItem('rezepte-seeded')==='1'}catch(e){}
- if(!R.length&&!seeded){R=makeSamples();for(const r of R)await DB.put(r).catch(()=>{});try{localStorage.setItem('rezepte-seeded','1')}catch(e){}}
- route();
+ if(!R.length&&!seeded&&!Sync.on()){R=makeSamples();for(const r of R)await DB.put(r).catch(()=>{});try{localStorage.setItem('rezepte-seeded','1')}catch(e){}}
+ route();Sync.run();
  try{if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{})}catch(e){}
  try{navigator.storage?.persist?.()}catch(e){}
 })();
